@@ -10,6 +10,8 @@ use SimpleSAML\Auth;
 use SimpleSAML\Error;
 use SimpleSAML\Logger;
 use SimpleSAML\Utils\HTTP;
+use Symfony\Contracts\HttpClient\Exception\ExceptionInterface as HttpClientException;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
 
 use function array_key_exists;
 use function array_merge;
@@ -190,17 +192,16 @@ class AttributeAddExternal extends Auth\ProcessingFilter
      */
     public function fetchInformation(string $url, string $jsonPath, array $context = []): string
     {
-        $http = $this->getHttp();
-        // no getHeaderss
         $this->logHeaderLengths($context);
         try {
-            $response = $http->fetch($url, $context);
-        } catch (Error\Exception | \InvalidArgumentException $ex) {
+            // getContent() throws on transport errors and on 3xx/4xx/5xx responses,
+            // the same as the deprecated Utils\HTTP::fetch() it replaces
+            $response = $this->getHttpClient($context)->request('GET', $url)->getContent();
+        } catch (HttpClientException | \InvalidArgumentException $ex) {
             $msg = 'AttributeAddExternal: failed to fetch ' . var_export($url, true)
                 . ': ' . $ex->getMessage();
             throw new Error\Exception($msg, 0, $ex);
         }
-        settype($response, "string");
         $responseArray = json_decode($response, true);
         if (is_null($responseArray)) {
             $msg = 'AttributeAddExternal: failed to decode response from ' . var_export($url, true);
@@ -245,12 +246,13 @@ class AttributeAddExternal extends Auth\ProcessingFilter
 
 
     /**
-     * Build the HTTP client used to fetch external data.
-     * Overridable so tests can substitute a test double instead of hitting the network.
+     * Build the HTTP client used to fetch external data, honouring SimpleSAMLphp's proxy configuration.
+     * Overridable so tests can substitute a mock client instead of hitting the network.
+     * @param array $context Symfony HttpClient options (e.g. 'headers'), as configured in 'context'.
      */
-    protected function getHttp(): HTTP
+    protected function getHttpClient(array $context): HttpClientInterface
     {
-        return new HTTP();
+        return (new HTTP())->createHttpClient($context);
     }
 
 

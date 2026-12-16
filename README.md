@@ -133,8 +133,11 @@ external service):
 ],
 ```
 
-`context` is passed through as-is to SimpleSAMLphp's `Utils\HTTP::fetch()`,
-so it accepts any option supported by PHP's [stream context](https://www.php.net/manual/en/context.php).
+`context` is passed through as-is to SimpleSAMLphp's `Utils\HTTP::createHttpClient()`,
+so it accepts any option supported by the
+[Symfony HttpClient](https://symfony.com/doc/current/http_client.html#configuration)
+(`headers`, `timeout`, `verify_peer`, ...). The `proxy` configured in
+SimpleSAMLphp's `config.php` is applied automatically.
 
 ## Error handling
 

@@ -7,13 +7,15 @@ namespace SimpleSAML\Test\attributeaddexternal\Auth\Process;
 use PHPUnit\Framework\TestCase;
 use SimpleSAML\Error;
 use SimpleSAML\Module\attributeaddexternal\Auth\Process\AttributeAddExternal;
-use SimpleSAML\Utils\HTTP;
+use Symfony\Component\HttpClient\MockHttpClient;
+use Symfony\Component\HttpClient\Response\MockResponse;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
 
 /**
  * Set of tests for "attributeaddexternal" module.
  *
- * These tests never hit the network: AttributeAddExternal::getHttp() is overridden
- * with a test double that fakes the responses a real external API would give.
+ * These tests never hit the network: AttributeAddExternal::getHttpClient() is overridden
+ * with a Symfony MockHttpClient that fakes the responses a real external API would give.
  *
  * @package SimpleSAML\Test
  */
@@ -23,35 +25,50 @@ class AttributeAddExternalTest extends TestCase
 
     private string $wrongUrl = 'https://127.0.0.1:8080/wrong';
 
+    private string $serverErrorUrl = 'https://127.0.0.1:8080/server-error';
 
     /**
-     * Build an HTTP double that fakes external responses instead of hitting the network.
+     * Options (headers included) of the last request sent through the mock client.
+     * @var array<string, mixed>
+     */
+    private array $lastRequestOptions = [];
+
+
+    /**
+     * Build a mock HTTP client that fakes external responses instead of hitting the network.
      *
      * - the configured wrong URL simulates a connection failure.
+     * - the configured server error URL answers with HTTP 500.
      * - google.es simulates a non-JSON response.
      * - anything else (fakerapi.it URLs) returns a canned JSON payload with a
      *   'data.0.username' of 'zpineiro', matching what the real API used to return.
+     *
+     * The filter's 'context' is applied as client options, as createHttpClient() does.
+     * @param array $context
      */
-    private function createHttpDouble(): HTTP
+    private function createMockHttpClient(array $context): HttpClientInterface
     {
-        $http = $this->createStub(HTTP::class);
-        $http->method('fetch')->willReturnCallback(function (string $url) {
+        $client = new MockHttpClient(function (string $method, string $url, array $options): MockResponse {
+            $this->lastRequestOptions = $options;
             if (str_starts_with($url, $this->wrongUrl)) {
-                throw new Error\Exception("Could not connect to '$url'");
+                return new MockResponse('', ['error' => "Could not connect to '$url'"]);
+            }
+            if (str_starts_with($url, $this->serverErrorUrl)) {
+                return new MockResponse('internal error', ['http_code' => 500]);
             }
             if (str_contains($url, 'google.es')) {
-                return '<html><body>not json</body></html>';
+                return new MockResponse('<html><body>not json</body></html>');
             }
-            return json_encode([
+            return new MockResponse((string) json_encode([
                 'status' => 'OK',
                 'code' => 200,
                 'total' => 1,
                 'data' => [
                     ['id' => 1, 'username' => 'zpineiro'],
                 ],
-            ]);
+            ]));
         });
-        return $http;
+        return $client->withOptions($context);
     }
 
 
@@ -64,18 +81,18 @@ class AttributeAddExternalTest extends TestCase
      */
     private function processFilter(array $config, array $request): array
     {
-        $http = $this->createHttpDouble();
-        $filter = new class ($config, null, $http) extends AttributeAddExternal {
-            public function __construct(array &$config, mixed $reserved, private readonly HTTP $httpDouble)
+        $factory = $this->createMockHttpClient(...);
+        $filter = new class ($config, null, $factory) extends AttributeAddExternal {
+            public function __construct(array &$config, mixed $reserved, private readonly \Closure $clientFactory)
             {
                 parent::__construct($config, $reserved);
             }
 
 
             #[\Override]
-            protected function getHttp(): HTTP
+            protected function getHttpClient(array $context): HttpClientInterface
             {
-                return $this->httpDouble;
+                return ($this->clientFactory)($context);
             }
         };
         $filter->process($request);
@@ -237,6 +254,26 @@ class AttributeAddExternalTest extends TestCase
 
 
     /**
+     * Test a non-2xx response from the external URL aborts processing.
+     */
+    public function testUrlServerError(): void
+    {
+        $config = [
+            'test' => [
+                'url' => $this->serverErrorUrl,
+                'jsonpath' => 'data.0.username',
+            ],
+        ];
+        $initialState = [
+            'Attributes' => [],
+        ];
+        $this->expectException(Error\Exception::class);
+        $this->expectExceptionMessage("AttributeAddExternal: failed to fetch '$this->serverErrorUrl'");
+        $this->processFilter($config, $initialState);
+    }
+
+
+    /**
      * Test obtain a new external attribute invalid jsonpath.
      */
     public function testinvalidJsonPath(): void
@@ -385,5 +422,10 @@ class AttributeAddExternalTest extends TestCase
         self::assertNotEquals($initialState, $result);
         self::assertArrayHasKey("test", $result['Attributes']);
         self::assertEquals("zpineiro", $result['Attributes']['test'][0]);
+        self::assertSame(
+            ['Authorization: Bearer yourApiKey'],
+            $this->lastRequestOptions['normalized_headers']['authorization'] ?? null,
+            'context headers must be sent with the request',
+        );
     }
 }
